@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>VSK Hub Control</title>
+<style>
+  :root { --bg:#0f1214; --card:#1a1f23; --line:#2b3237; --text:#e8ecef; --dim:#8a959c; --ok:#3fbf6f; --late:#e0a030; --bad:#e5484d; --accent:#4c9aff; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.35 -apple-system, system-ui, sans-serif; padding:12px 12px 40px; }
+  h1 { font-size:20px; margin:0 0 8px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:12px 14px; background:var(--accent); color:#fff; }
+  button.ghost { background:var(--line); }
+  button:disabled { opacity:.4; }
+  input { font:inherit; background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:11px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:12px; margin-top:12px; }
+  .dim { color:var(--dim); font-size:14px; }
+  .pill { font-size:13px; font-weight:700; padding:3px 8px; border-radius:99px; background:var(--line); }
+  .up { background:var(--ok); color:#000; } .down { background:var(--bad); }
+  .vital { display:grid; grid-template-columns:70px 64px 1fr 64px; gap:8px; align-items:center; margin-top:10px; }
+  .vital b { font-size:26px; text-align:center; }
+  .score { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; text-align:center; }
+  .score div { background:var(--bg); border-radius:10px; padding:8px 2px; }
+  .score b { display:block; font-size:22px; }
+  #verdict { font-size:22px; font-weight:800; text-align:center; padding:10px; border-radius:10px; margin-top:8px; background:var(--line); }
+  #log { font:13px/1.5 ui-monospace, Menlo, monospace; max-height:260px; overflow:auto; }
+  .OK { color:var(--ok); } .LATE { color:var(--late); } .MISS, .NOLINK, .ERR, .BUSY { color:var(--bad); }
+</style>
+</head>
+<body>
+<h1>VSK Hub Control</h1>
+<div class="row">
+  <button id="connect">Connect to hub</button>
+  <span id="hub" class="dim">Not connected</span>
+</div>
+
+<div class="card">
+  <div class="row"><input id="note" placeholder="Run label, e.g. Hub A bench" style="flex:1"><button id="sendNote" class="ghost">Label</button></div>
+  <div class="dim" style="margin-top:6px">The label goes into the hub's log so you can tell runs apart.</div>
+</div>
+
+<div id="devices"></div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between"><b>Stress test</b><span class="dim">60 changes, all devices</span></div>
+  <div class="row" style="margin-top:10px">
+    <button class="stress" data-rate="2">2 per sec</button>
+    <button class="stress" data-rate="5">5 per sec</button>
+    <button class="stress" data-rate="10">10 per sec</button>
+  </div>
+  <div id="stressInfo" class="dim" style="margin-top:6px"></div>
+</div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between"><b>Score</b><button id="reset" class="ghost">Reset</button></div>
+  <div class="score" style="margin-top:10px">
+    <div><b id="sOK">0</b><span class="dim">OK</span></div>
+    <div><b id="sLATE">0</b><span class="dim">Late</span></div>
+    <div><b id="sMISS">0</b><span class="dim">Missed</span></div>
+    <div><b id="sSENT">0</b><span class="dim">Sent</span></div>
+    <div><b id="sMED">-</b><span class="dim">Typical ms</span></div>
+    <div><b id="sWORST">-</b><span class="dim">Worst ms</span></div>
+    <div><b id="sHUB">-</b><span class="dim">Hub ms</span></div>
+    <div><b id="sOPEN">0</b><span class="dim">Waiting</span></div>
+  </div>
+  <div id="verdict">No commands yet</div>
+  <button id="saveSum" class="ghost" style="width:100%;margin-top:8px">Save this score to the hub log</button>
+</div>
+
+<div class="card"><b>Last commands</b><div id="log" class="dim" style="margin-top:6px"></div></div>
+
+<script>
+const HUB_SVC = "a8f10001-5a1e-4c6b-9b7e-7a3d2c1b0001";
+const HUB_CMD = "a8f10002-5a1e-4c6b-9b7e-7a3d2c1b0001";
+const HUB_EVT = "a8f10003-5a1e-4c6b-9b7e-7a3d2c1b0001";
+const OK_WITHIN_MS = 500;
+const GIVE_UP_MS = 3000;
+const VITALS = {
+  SPO2:  [["hr", 80, 5], ["spo2", 98, 1]],
+  EMMA:  [["etco2", 38, 2], ["rr", 16, 2]],
+  PULSE: [["hr", 80, 5]],
+  CUFF:  [["sys", 120, 5], ["dia", 80, 5]],
+};
+
+let dev = null, cmdChr = null, nextId = 1, chain = Promise.resolve();
+const devices = {};
+const pending = new Map();
+let results = [], hubLegs = [];
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+function write(text) {
+  chain = chain.then(() => {
+    if (!cmdChr) throw new Error("not connected");
+    const data = enc.encode(text);
+    return cmdChr.writeValueWithoutResponse ? cmdChr.writeValueWithoutResponse(data) : cmdChr.writeValue(data);
+  }).catch(e => logLine("write failed: " + e.message, "ERR"));
+  return chain;
+}
+
+async function connect() {
+  if (!navigator.bluetooth) { alert("This browser has no Bluetooth. On iPhone, open this page in the Bluefy app."); return; }
+  try {
+    if (!dev) {
+      dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [HUB_SVC] }] });
+      dev.addEventListener("gattserverdisconnected", onLost);
+    }
+    $("hub").textContent = "Connecting...";
+    const gatt = await dev.gatt.connect();
+    const svc = await gatt.getPrimaryService(HUB_SVC);
+    cmdChr = await svc.getCharacteristic(HUB_CMD);
+    const evt = await svc.getCharacteristic(HUB_EVT);
+    evt.addEventListener("characteristicvaluechanged", e => onHub(dec.decode(e.target.value)));
+    await evt.startNotifications();
+    $("hub").textContent = "Connected to " + dev.name;
+    $("connect").textContent = "Reconnect";
+    write("list");
+    if ($("note").value) write("note " + $("note").value);
+  } catch (e) {
+    $("hub").textContent = "Not connected: " + e.message;
+  }
+}
+
+function onLost() {
+  cmdChr = null;
+  $("hub").textContent = "Hub link lost. Tap Reconnect.";
+}
+
+function onHub(text) {
+  const p = text.trim().split(" ");
+  if (p[0] === "h") { $("hub").textContent = "Connected to " + p[1] + " (" + p.slice(2).join(" ") + ")"; return; }
+  if (p[0] === "d") { showDevice(p[1], p[2] === "up", p[3]); return; }
+  if (p[0] === "a") finish(+p[1], p[2], p[3], +p[4]);
+}
+
+function showDevice(role, up, rssi) {
+  let d = devices[role];
+  if (!d) {
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `<div class="row" style="justify-content:space-between"><b>${role}</b><span><span class="dim rssi"></span> <span class="pill state"></span></span></div>`;
+    d = devices[role] = { card, values: {} };
+    for (const [key, start, step] of VITALS[role] || [["val", 50, 5]]) {
+      d.values[key] = start;
+      const row = document.createElement("div");
+      row.className = "vital";
+      row.innerHTML = `<span class="dim">${key.toUpperCase()}</span><button class="ghost">-${step}</button><b>${start}</b><button class="ghost">+${step}</button>`;
+      const [minus, shown, plus] = [row.children[1], row.children[2], row.children[3]];
+      const change = delta => { d.values[key] += delta; shown.textContent = d.values[key]; send(role, key, d.values[key]); };
+      minus.onclick = () => change(-step);
+      plus.onclick = () => change(step);
+      card.appendChild(row);
+    }
+    $("devices").appendChild(card);
+  }
+  d.up = up;
+  d.card.querySelector(".state").textContent = up ? "LINKED" : "LOST";
+  d.card.querySelector(".state").className = "pill state " + (up ? "up" : "down");
+  d.card.querySelector(".rssi").textContent = up ? "signal " + rssi + " dBm" : "";
+}
+
+function send(role, key, value) {
+  const id = nextId++;
+  pending.set(id, { role, cmd: key + " " + value, t0: performance.now() });
+  write(`c ${id} ${role} ${key} ${value}`);
+  setTimeout(() => { if (pending.has(id)) finish(id, role, "MISS", null); }, GIVE_UP_MS);
+  refresh();
+}
+
+function finish(id, role, result, hubMs) {
+  const p = pending.get(id);
+  if (!p) return;
+  pending.delete(id);
+  const total = Math.round(performance.now() - p.t0);
+  if (result === "OK" && total > OK_WITHIN_MS) result = "LATE";
+  results.push({ id, role, result, total });
+  if (hubMs != null && result !== "MISS") hubLegs.push(hubMs);
+  logLine(`#${id} ${role} ${p.cmd}  ${result}  ${total} ms` + (hubMs != null ? `  (hub ${hubMs})` : ""), result);
+  refresh();
+}
+
+function logLine(text, cls) {
+  const el = document.createElement("div");
+  el.className = cls || "";
+  el.textContent = text;
+  $("log").prepend(el);
+  while ($("log").children.length > 40) $("log").lastChild.remove();
+}
+
+const median = a => { if (!a.length) return "-"; const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+
+function verdict(r) {
+  if (!r.length) return { text: "No commands yet", color: "var(--line)" };
+  const bad = r.filter(x => x.result !== "OK" && x.result !== "LATE").length;
+  const late = r.filter(x => x.result === "LATE").length;
+  if (bad === 0 && late === 0) return { text: "PASS: every command landed in 0.5 s", color: "var(--ok)" };
+  return { text: `FAIL: ${late} late, ${bad} missed or refused`, color: "var(--bad)" };
+}
+
+function counts() {
+  const c = { OK: 0, LATE: 0, MISS: 0 };
+  for (const x of results) c[x.result === "OK" ? "OK" : x.result === "LATE" ? "LATE" : "MISS"]++;
+  return c;
+}
+
+function refresh() {
+  const c = counts();
+  $("sOK").textContent = c.OK;
+  $("sLATE").textContent = c.LATE;
+  $("sMISS").textContent = c.MISS;
+  $("sSENT").textContent = results.length + pending.size;
+  $("sOPEN").textContent = pending.size;
+  const answered = results.filter(x => x.result === "OK" || x.result === "LATE").map(x => x.total);
+  $("sMED").textContent = median(answered);
+  $("sWORST").textContent = answered.length ? Math.max(...answered) : "-";
+  $("sHUB").textContent = median(hubLegs);
+  const v = verdict(results);
+  $("verdict").textContent = v.text;
+  $("verdict").style.background = v.color;
+}
+
+function saveSummary() {
+  const c = counts();
+  const answered = results.filter(x => x.result === "OK" || x.result === "LATE").map(x => x.total);
+  write(`note SCORE sent=${results.length} ok=${c.OK} late=${c.LATE} miss=${c.MISS} typical=${median(answered)} worst=${answered.length ? Math.max(...answered) : "-"} | ${$("note").value || "-"}`);
+  setTimeout(() => write("note " + ($("note").value || "-")), 300);
+  logLine("Score saved to hub log.", "OK");
+}
+
+async function stress(rate) {
+  const roles = Object.keys(devices).filter(r => devices[r].up);
+  if (!roles.length) { alert("No linked devices yet."); return; }
+  document.querySelectorAll(".stress").forEach(b => b.disabled = true);
+  for (let i = 0; i < 60; i++) {
+    const role = roles[i % roles.length];
+    const [key, start, step] = VITALS[role] ? VITALS[role][i % VITALS[role].length] : ["val", 50, 5];
+    send(role, key, start + ((i * step) % (step * 6)));
+    $("stressInfo").textContent = `Sending ${i + 1} of 60 at ${rate} per second...`;
+    await new Promise(r => setTimeout(r, 1000 / rate));
+  }
+  $("stressInfo").textContent = `Done: 60 sent at ${rate} per second. Waiting for the last answers.`;
+  document.querySelectorAll(".stress").forEach(b => b.disabled = false);
+}
+
+$("connect").onclick = connect;
+$("sendNote").onclick = () => write("note " + ($("note").value || "-"));
+$("saveSum").onclick = saveSummary;
+$("reset").onclick = () => { results = []; hubLegs = []; $("log").innerHTML = ""; refresh(); };
+document.querySelectorAll(".stress").forEach(b => b.onclick = () => stress(+b.dataset.rate));
+</script>
+</body>
+</html>
