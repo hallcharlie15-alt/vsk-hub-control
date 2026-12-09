@@ -85,6 +85,7 @@ const VITALS = {
 
 let dev = null, cmdChr = null, nextId = 1, chain = Promise.resolve();
 const devices = {};
+const vitalsFor = role => VITALS[role] || [["val", 50, 5]];
 const pending = new Map();
 let results = [], hubLegs = [];
 const $ = id => document.getElementById(id);
@@ -111,7 +112,8 @@ async function connect() {
     const svc = await gatt.getPrimaryService(HUB_SVC);
     cmdChr = await svc.getCharacteristic(HUB_CMD);
     const evt = await svc.getCharacteristic(HUB_EVT);
-    evt.addEventListener("characteristicvaluechanged", e => onHub(dec.decode(e.target.value)));
+    evt.removeEventListener("characteristicvaluechanged", onEvt);
+    evt.addEventListener("characteristicvaluechanged", onEvt);
     await evt.startNotifications();
     $("hub").textContent = "Connected to " + dev.name;
     $("connect").textContent = "Reconnect";
@@ -121,6 +123,8 @@ async function connect() {
     $("hub").textContent = "Not connected: " + e.message;
   }
 }
+
+function onEvt(e) { onHub(dec.decode(e.target.value)); }
 
 function onLost() {
   cmdChr = null;
@@ -140,14 +144,14 @@ function showDevice(role, up, rssi) {
     const card = document.createElement("div");
     card.className = "card";
     card.innerHTML = `<div class="row" style="justify-content:space-between"><b>${role}</b><span><span class="dim rssi"></span> <span class="pill state"></span></span></div>`;
-    d = devices[role] = { card, values: {} };
-    for (const [key, start, step] of VITALS[role] || [["val", 50, 5]]) {
-      d.values[key] = start;
+    d = devices[role] = { card };
+    for (const [key, start, step] of vitalsFor(role)) {
+      let value = start;
       const row = document.createElement("div");
       row.className = "vital";
       row.innerHTML = `<span class="dim">${key.toUpperCase()}</span><button class="ghost">-${step}</button><b>${start}</b><button class="ghost">+${step}</button>`;
       const [minus, shown, plus] = [row.children[1], row.children[2], row.children[3]];
-      const change = delta => { d.values[key] += delta; shown.textContent = d.values[key]; send(role, key, d.values[key]); };
+      const change = delta => { value += delta; shown.textContent = value; send(role, key, value); };
       minus.onclick = () => change(-step);
       plus.onclick = () => change(step);
       card.appendChild(row);
@@ -162,7 +166,7 @@ function showDevice(role, up, rssi) {
 
 function send(role, key, value) {
   const id = nextId++;
-  pending.set(id, { role, cmd: key + " " + value, t0: performance.now() });
+  pending.set(id, { cmd: key + " " + value, t0: performance.now() });
   write(`c ${id} ${role} ${key} ${value}`);
   setTimeout(() => { if (pending.has(id)) finish(id, role, "MISS", null); }, GIVE_UP_MS);
   refresh();
@@ -174,8 +178,8 @@ function finish(id, role, result, hubMs) {
   pending.delete(id);
   const total = Math.round(performance.now() - p.t0);
   if (result === "OK" && total > OK_WITHIN_MS) result = "LATE";
-  results.push({ id, role, result, total });
-  if (hubMs != null && result !== "MISS") hubLegs.push(hubMs);
+  results.push({ result, total });
+  if (result === "OK" || result === "LATE") hubLegs.push(hubMs);
   logLine(`#${id} ${role} ${p.cmd}  ${result}  ${total} ms` + (hubMs != null ? `  (hub ${hubMs})` : ""), result);
   refresh();
 }
@@ -190,18 +194,21 @@ function logLine(text, cls) {
 
 const median = a => { if (!a.length) return "-"; const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
 
-function verdict(r) {
-  if (!r.length) return { text: "No commands yet", color: "var(--line)" };
-  const bad = r.filter(x => x.result !== "OK" && x.result !== "LATE").length;
-  const late = r.filter(x => x.result === "LATE").length;
-  if (bad === 0 && late === 0) return { text: "PASS: every command landed in 0.5 s", color: "var(--ok)" };
-  return { text: `FAIL: ${late} late, ${bad} missed or refused`, color: "var(--bad)" };
-}
-
 function counts() {
   const c = { OK: 0, LATE: 0, MISS: 0 };
-  for (const x of results) c[x.result === "OK" ? "OK" : x.result === "LATE" ? "LATE" : "MISS"]++;
+  for (const x of results) c[x.result in c ? x.result : "MISS"]++;
   return c;
+}
+
+function answeredTimes() {
+  const t = results.filter(x => x.result === "OK" || x.result === "LATE").map(x => x.total);
+  return { typical: median(t), worst: t.length ? Math.max(...t) : "-" };
+}
+
+function verdict(c) {
+  if (!results.length) return { text: "No commands yet", color: "var(--line)" };
+  if (c.LATE === 0 && c.MISS === 0) return { text: "PASS: every command landed in 0.5 s", color: "var(--ok)" };
+  return { text: `FAIL: ${c.LATE} late, ${c.MISS} missed or refused`, color: "var(--bad)" };
 }
 
 function refresh() {
@@ -211,19 +218,19 @@ function refresh() {
   $("sMISS").textContent = c.MISS;
   $("sSENT").textContent = results.length + pending.size;
   $("sOPEN").textContent = pending.size;
-  const answered = results.filter(x => x.result === "OK" || x.result === "LATE").map(x => x.total);
-  $("sMED").textContent = median(answered);
-  $("sWORST").textContent = answered.length ? Math.max(...answered) : "-";
+  const t = answeredTimes();
+  $("sMED").textContent = t.typical;
+  $("sWORST").textContent = t.worst;
   $("sHUB").textContent = median(hubLegs);
-  const v = verdict(results);
+  const v = verdict(c);
   $("verdict").textContent = v.text;
   $("verdict").style.background = v.color;
 }
 
 function saveSummary() {
   const c = counts();
-  const answered = results.filter(x => x.result === "OK" || x.result === "LATE").map(x => x.total);
-  write(`note SCORE sent=${results.length} ok=${c.OK} late=${c.LATE} miss=${c.MISS} typical=${median(answered)} worst=${answered.length ? Math.max(...answered) : "-"} | ${$("note").value || "-"}`);
+  const t = answeredTimes();
+  write(`note SCORE sent=${results.length} ok=${c.OK} late=${c.LATE} miss=${c.MISS} typical=${t.typical} worst=${t.worst} | ${$("note").value || "-"}`);
   setTimeout(() => write("note " + ($("note").value || "-")), 300);
   logLine("Score saved to hub log.", "OK");
 }
@@ -234,7 +241,8 @@ async function stress(rate) {
   document.querySelectorAll(".stress").forEach(b => b.disabled = true);
   for (let i = 0; i < 60; i++) {
     const role = roles[i % roles.length];
-    const [key, start, step] = VITALS[role] ? VITALS[role][i % VITALS[role].length] : ["val", 50, 5];
+    const list = vitalsFor(role);
+    const [key, start, step] = list[i % list.length];
     send(role, key, start + ((i * step) % (step * 6)));
     $("stressInfo").textContent = `Sending ${i + 1} of 60 at ${rate} per second...`;
     await new Promise(r => setTimeout(r, 1000 / rate));
